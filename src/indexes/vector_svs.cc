@@ -1986,11 +1986,9 @@ bool VectorSVS<T>::DeleteFromSvs(uint64_t internal_id, size_t* deleted,
 namespace {
 // Repairs one drain runs per turn before requeuing itself.
 constexpr size_t kRepairsPerTurn = 256;
-// Drains per index at once: half the maintenance budget, like the background
-// consolidation they replace, so the writer pool keeps room for writes.
-size_t MaxRepairDrains() {
-  return std::max<size_t>(1, SvsMaintenanceThreads::Limit() / 2);
-}
+// Drains per index at once: the whole maintenance budget. Each drain requeues
+// itself after a turn, so writes still interleave with them on the pool.
+size_t MaxRepairDrains() { return SvsMaintenanceThreads::Limit(); }
 }  // namespace
 
 template <typename T>
