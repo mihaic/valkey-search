@@ -1710,9 +1710,9 @@ TEST_F(VectorSVSTest, ModifyChurnConsolidatesDeletedSlots) {
   }
 }
 
-// Deleting every entry triggers consolidation with nothing left to compact
-// (SVS can't compact an empty index), so the ids stay listed; the index must
-// keep working, and the next consolidation with live entries clears them.
+// Deleting every entry past the trigger leaves nothing to compact (SVS can't
+// compact an empty index), so the index frees its handle; it must keep
+// accepting writes, which build a new one.
 TEST_F(VectorSVSTest, DeleteAllConsolidatesAndKeepsAcceptingWrites) {
   const size_t kKeys = 1100;  // past the 1024-slot trigger
   auto index = VectorSVS<float>::Create(
@@ -1731,6 +1731,9 @@ TEST_F(VectorSVSTest, DeleteAllConsolidatesAndKeepsAcceptingWrites) {
   }
   VectorSVSTestPeer::WaitForConsolidation(**index);
   EXPECT_EQ(AsBase(*index)->GetLabelCount(), 0u);
+  // Emptied, so its handle is freed and no deleted slot stays counted.
+  EXPECT_EQ(VectorSVSTestPeer::Handle(**index), nullptr);
+  EXPECT_EQ(VectorSVSTestPeer::DeletedIdCount(**index), 0u);
 
   VMSDK_EXPECT_OK(testing_infra::AddVectorRecord(**index, IndexToKey(0),
                                                  VectorToStr(vectors[0])));
@@ -1739,12 +1742,13 @@ TEST_F(VectorSVSTest, DeleteAllConsolidatesAndKeepsAcceptingWrites) {
   ASSERT_EQ(result->size(), 1u);
   EXPECT_EQ((*result)[0].external_id, IndexToKey(0));
 
+  // One delete with a key still live stays below the trigger.
   VMSDK_EXPECT_OK(testing_infra::AddVectorRecord(**index, IndexToKey(1),
                                                  VectorToStr(vectors[1])));
   VMSDK_EXPECT_OK(
       (*index)->RemoveRecord(IndexToKey(1), indexes::DeletionType::kRecord));
   VectorSVSTestPeer::WaitForConsolidation(**index);
-  EXPECT_EQ(VectorSVSTestPeer::DeletedIdCount(**index), 0u);
+  EXPECT_EQ(VectorSVSTestPeer::DeletedIdCount(**index), 1u);
 }
 
 // A restored index is FINE_GRAIN, so it consolidates in the background like
@@ -1850,6 +1854,77 @@ TEST_F(VectorSVSTest, SmallIndexMaintainsSingleThreaded) {
   ASSERT_GT(SvsMaintenanceThreads::Limit(), 1u);
   EXPECT_EQ(SvsMaintenanceThreads::Limit(VectorSVSTestPeer::Handle(**index)),
             1u);
+}
+
+// SVS can't compact an index with no live entries, so a consolidation that
+// runs once every vector is deleted keeps the ids; the next one, with live
+// entries again, compacts. Repeated fill and delete-all cycles then reuse the
+// freed slots instead of growing.
+TEST_F(VectorSVSTest, FillAndDeleteAllCyclesReuseSlots) {
+  const size_t kKeys = 1024;  // the last delete triggers, with none live
+  auto proto =
+      CreateSVSVectorIndexProto(kDimensions, data_model::DISTANCE_METRIC_L2,
+                                data_model::SVS_COMPRESSION_NONE);
+  proto.set_initial_cap(64);  // small blocks, so growth shows
+  auto index = VectorSVS<float>::Create(proto, attribute_identifier,
+                                        attribute_data_type, 0);
+  VMSDK_EXPECT_OK(index);
+  auto vectors = DeterministicallyGenerateVectors(kKeys, kDimensions, 5.0);
+  std::vector<size_t> filled_bytes;
+  for (int cycle = 0; cycle < 4; ++cycle) {
+    for (size_t i = 0; i < kKeys; ++i) {
+      VMSDK_EXPECT_OK(testing_infra::AddVectorRecord(**index, IndexToKey(i),
+                                                     VectorToStr(vectors[i])));
+    }
+    filled_bytes.push_back(SvsDataBytes(**index));
+    for (size_t i = 0; i < kKeys; ++i) {
+      VMSDK_EXPECT_OK((*index)->RemoveRecord(IndexToKey(i),
+                                             indexes::DeletionType::kRecord));
+    }
+    VectorSVSTestPeer::WaitForConsolidation(**index);
+  }
+  // At most one cycle's slots are held when the next fill starts.
+  EXPECT_LE(filled_bytes[3], filled_bytes[1])
+      << "cycle bytes: " << filled_bytes[0] << ", " << filled_bytes[1] << ", "
+      << filled_bytes[2] << ", " << filled_bytes[3];
+  auto result = (*index)->Search(VectorToStr(vectors[0]), 1, CancelNever());
+  VMSDK_EXPECT_OK(result);
+  EXPECT_TRUE(result->empty());
+}
+
+// Deleting every key frees the SVS handle, so an emptied index holds no SVS
+// memory or deleted slots, even when the last deletes stay below the
+// consolidation trigger. The next add builds a new handle.
+TEST_F(VectorSVSTest, EmptiedIndexReleasesItsHandle) {
+  const size_t kKeys = 100;  // below the 1024 consolidation trigger
+  auto index = VectorSVS<float>::Create(
+      CreateSVSVectorIndexProto(kDimensions, data_model::DISTANCE_METRIC_L2,
+                                data_model::SVS_COMPRESSION_NONE),
+      attribute_identifier, attribute_data_type, 0);
+  VMSDK_EXPECT_OK(index);
+  auto vectors = DeterministicallyGenerateVectors(kKeys, kDimensions, 5.0);
+  for (size_t i = 0; i < kKeys; ++i) {
+    VMSDK_EXPECT_OK(testing_infra::AddVectorRecord(**index, IndexToKey(i),
+                                                   VectorToStr(vectors[i])));
+  }
+  for (size_t i = 0; i < kKeys; ++i) {
+    VMSDK_EXPECT_OK(
+        (*index)->RemoveRecord(IndexToKey(i), indexes::DeletionType::kRecord));
+  }
+  VectorSVSTestPeer::WaitForConsolidation(**index);
+  EXPECT_EQ(VectorSVSTestPeer::Handle(**index), nullptr);
+  EXPECT_EQ(VectorSVSTestPeer::DeletedIdCount(**index), 0u);
+  auto empty = (*index)->Search(VectorToStr(vectors[0]), 1, CancelNever());
+  VMSDK_EXPECT_OK(empty);
+  EXPECT_TRUE(empty->empty());
+
+  VMSDK_EXPECT_OK(testing_infra::AddVectorRecord(**index, IndexToKey(0),
+                                                 VectorToStr(vectors[0])));
+  EXPECT_NE(VectorSVSTestPeer::Handle(**index), nullptr);
+  auto found = (*index)->Search(VectorToStr(vectors[0]), 1, CancelNever());
+  VMSDK_EXPECT_OK(found);
+  ASSERT_EQ(found->size(), 1u);
+  EXPECT_EQ((*found)[0].external_id, IndexToKey(0));
 }
 
 // SVS saves a FINE_GRAIN index's slots as they are, deleted ones included,
@@ -2193,6 +2268,36 @@ std::vector<std::vector<float>> RandomVectors(size_t count, int dimensions) {
 AttributeData VectorData(VectorBase &index, int i,
                          const std::vector<float> &vector) {
   return std::move(PrepareRecord(index, i, vector).data);
+}
+
+// An emptied SQ8 index starts over like a new one: uncompressed until it
+// holds TRAINING_THRESHOLD vectors again, then converted from those.
+TEST_F(VectorSVSTest, EmptiedSq8IndexTrainsAgain) {
+  constexpr uint32_t kThreshold = 64;
+  auto index = VectorSVS<float>::Create(
+      Sq8Proto(kDimensions, data_model::DISTANCE_METRIC_L2, kThreshold),
+      attribute_identifier, attribute_data_type, 0);
+  VMSDK_EXPECT_OK(index);
+  auto vectors = RandomVectors(2 * kThreshold, kDimensions);
+  for (size_t i = 0; i < kThreshold; ++i) {
+    VMSDK_EXPECT_OK(testing_infra::AddVectorRecord(**index, IndexToKey(i),
+                                                   VectorToStr(vectors[i])));
+  }
+  ASSERT_FALSE(VectorSVSTestPeer::CompressionPending(**index));
+  for (size_t i = 0; i < kThreshold; ++i) {
+    VMSDK_EXPECT_OK(
+        (*index)->RemoveRecord(IndexToKey(i), indexes::DeletionType::kRecord));
+  }
+  VectorSVSTestPeer::WaitForConsolidation(**index);
+  EXPECT_EQ(VectorSVSTestPeer::Handle(**index), nullptr);
+  EXPECT_TRUE(VectorSVSTestPeer::CompressionPending(**index));
+  for (size_t i = kThreshold; i < 2 * kThreshold; ++i) {
+    VMSDK_EXPECT_OK(testing_infra::AddVectorRecord(**index, IndexToKey(i),
+                                                   VectorToStr(vectors[i])));
+    EXPECT_EQ(VectorSVSTestPeer::CompressionPending(**index),
+              i + 1 < 2 * kThreshold)
+        << "after " << i + 1 - kThreshold << " adds";
+  }
 }
 
 class VectorSVSSq8MetricTest

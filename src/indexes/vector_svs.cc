@@ -437,8 +437,8 @@ class ScopedSvsError {
 
 // SVS can't compact an index with no live entries, and the C API's add_points
 // reuses the slots consolidation frees only after a compaction. So when a
-// consolidation leaves no live entries, its ids stay listed and the next
-// consolidation, with live entries again, compacts them.
+// consolidation leaves no live entries, the index frees its handle instead
+// (ResetIfEmptied).
 bool HasLiveEntries(svs_index_h index) {
   size_t live = 0;
   ScopedSvsError err;
@@ -1939,12 +1939,38 @@ absl::Status VectorSVS<T>::InsertVector(uint64_t internal_id,
 }
 
 template <typename T>
+void VectorSVS<T>::ResetIfEmptied() {
+  // SVS can't compact an index with no live entries, so an emptied one would
+  // keep its deleted slots until later adds and deletes compact them. Adds
+  // take resize_mutex_ shared, so none is inside SVS now; one that already
+  // added to SVS shows up as a live entry, and one still to come builds a new
+  // handle.
+  if (svs_index_ == nullptr || HasLiveEntries(svs_index_)) return;
+  {
+    absl::MutexLock map_lock(&label_mutex_);
+    if (!label_to_record_.empty()) return;
+    deleted_ids_.clear();
+  }
+  svs_index_free(svs_index_);
+  svs_index_ = nullptr;
+  memory_bytes_.store(0);
+  // A new handle starts like the first one: built with kSvsSyncKind, and
+  // uncompressed until the training threshold when SQ8 trains.
+  mutations_exclusive_.store(false, std::memory_order_release);
+  compression_pending_.store(build_config_.training_threshold > 0,
+                             std::memory_order_release);
+}
+
+template <typename T>
 void VectorSVS<T>::MaybeConsolidate() {
   auto due = [this]() {
     absl::ReaderMutexLock map_lock(&label_mutex_);
+    // An index that deletes have emptied is due at once, so it is reset
+    // (ResetIfEmptied) instead of holding the deleted slots.
     return deleted_ids_.size() >=
-           std::max(kConsolidateMinDeleted,
-                    label_to_record_.size() / kConsolidateLiveDivisor);
+               std::max(kConsolidateMinDeleted,
+                        label_to_record_.size() / kConsolidateLiveDivisor) ||
+           (label_to_record_.empty() && !deleted_ids_.empty());
   };
   if (!due()) return;
   if (!mutations_exclusive_.load(std::memory_order_acquire)) {
@@ -1984,7 +2010,10 @@ void VectorSVS<T>::MaybeConsolidate() {
         << SvsErrorToStatus(err.get(), "index_dynamic_consolidate");
     return;
   }
-  if (!HasLiveEntries(svs_index_)) return;
+  if (!HasLiveEntries(svs_index_)) {
+    ResetIfEmptied();
+    return;
+  }
   // add_points reuses the freed slots only after compaction, so their ids
   // stay counted (and the trigger retries) until it succeeds.
   if (!svs_index_dynamic_compact(svs_index_, /*batchsize=*/0, err.get())) {
@@ -2000,6 +2029,10 @@ void VectorSVS<T>::MaybeConsolidate() {
 template <typename T>
 void VectorSVS<T>::ConsolidateConcurrently() {
   const bool succeeded = ConsolidatePass();
+  if (!succeeded && !SvsMaintenance::Stopped()) {
+    absl::WriterMutexLock lock(&resize_mutex_);
+    ResetIfEmptied();
+  }
   consolidating_.store(false);
   // Deletes that arrived during the pass couldn't schedule one, so check them
   // now. Not after a failure (no immediate retry), an emptied index or

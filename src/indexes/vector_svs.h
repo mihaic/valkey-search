@@ -311,6 +311,11 @@ class VectorSVS : public VectorType<T>,
   void ConsolidateConcurrently()
       ABSL_LOCKS_EXCLUDED(resize_mutex_, label_mutex_, consolidation_mutex_);
   // One background consolidate + compact; true if both ran and succeeded.
+  // Frees the SVS handle of an index that deletes have emptied, so it holds no
+  // SVS memory; the next add builds a new one. The caller holds resize_mutex_
+  // exclusively.
+  void ResetIfEmptied() ABSL_EXCLUSIVE_LOCKS_REQUIRED(resize_mutex_)
+      ABSL_LOCKS_EXCLUDED(label_mutex_);
   bool ConsolidatePass()
       ABSL_LOCKS_EXCLUDED(resize_mutex_, label_mutex_, consolidation_mutex_);
   // FT.INFO's memory_bytes. SVS reports memory under its exclusive lock,
