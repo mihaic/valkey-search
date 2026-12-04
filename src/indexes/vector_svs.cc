@@ -1178,6 +1178,7 @@ VectorSVS<T>::~VectorSVS() {
   if (!unavailable_.empty()) {
     --Metrics::GetStats().svs_unavailable_indexes;
   }
+  FreePendingRepairs();
   if (svs_index_ != nullptr) {
     svs_index_free(svs_index_);
     svs_index_ = nullptr;
@@ -1797,9 +1798,7 @@ absl::Status VectorSVS<T>::RemoveRecordImpl(uint64_t internal_id) {
                          mutations_exclusive_.load(std::memory_order_acquire));
     if (svs_index_ != nullptr) {
       ScopedSvsError err;
-      if (!svs_index_dynamic_delete_points(svs_index_, &internal_id,
-                                           /*num_vectors=*/1, &deleted,
-                                           err.get())) {
+      if (!DeleteFromSvs(internal_id, &deleted, err.get())) {
         ++Metrics::GetStats().svs_remove_exceptions_cnt;
         svs_status = SvsErrorToStatus(err.get(), "index_dynamic_delete_points");
       }
@@ -1859,9 +1858,7 @@ absl::Status VectorSVS<T>::ModifyRecordImpl(uint64_t internal_id,
     if (svs_index_ != nullptr) {
       ScopedSvsError err;
       size_t deleted = 0;
-      if (!svs_index_dynamic_delete_points(svs_index_, &internal_id,
-                                           /*num_vectors=*/1, &deleted,
-                                           err.get())) {
+      if (!DeleteFromSvs(internal_id, &deleted, err.get())) {
         ++Metrics::GetStats().svs_modify_exceptions_cnt;
         return SvsErrorToStatus(err.get(),
                                 "modify: index_dynamic_delete_points");
@@ -1951,6 +1948,8 @@ void VectorSVS<T>::ResetIfEmptied() {
     if (!label_to_record_.empty()) return;
     deleted_ids_.clear();
   }
+  // Queued repairs keep the old handle alive; they are no-ops now.
+  FreePendingRepairs();
   svs_index_free(svs_index_);
   svs_index_ = nullptr;
   memory_bytes_.store(0);
@@ -1959,6 +1958,117 @@ void VectorSVS<T>::ResetIfEmptied() {
   mutations_exclusive_.store(false, std::memory_order_release);
   compression_pending_.store(build_config_.training_threshold > 0,
                              std::memory_order_release);
+}
+
+template <typename T>
+bool VectorSVS<T>::DeleteFromSvs(uint64_t internal_id, size_t* deleted,
+                                 svs_error_h err) {
+  if (mutations_exclusive_.load(std::memory_order_acquire)) {
+    return svs_index_dynamic_delete_points(svs_index_, &internal_id,
+                                           /*num_vectors=*/1, deleted, err);
+  }
+  const size_t id = internal_id;
+  svs_task_h task =
+      svs_task_create_points_deletion(svs_index_, &id, 1, deleted, err);
+  if (task == nullptr) return false;
+  if (*deleted == 0) {
+    svs_task_drop(task);
+    return true;
+  }
+  {
+    absl::MutexLock lock(&repair_mutex_);
+    pending_repairs_.push_back(task);
+  }
+  ScheduleRepairsIfPending();
+  return true;
+}
+
+namespace {
+// Repairs one drain runs per turn before requeuing itself.
+constexpr size_t kRepairsPerTurn = 256;
+// Drains per index at once: half the maintenance budget, like the background
+// consolidation they replace, so the writer pool keeps room for writes.
+size_t MaxRepairDrains() {
+  return std::max<size_t>(1, SvsMaintenanceThreads::Limit() / 2);
+}
+}  // namespace
+
+template <typename T>
+void VectorSVS<T>::DrainRepairs() {
+  // Takes up to kRepairsPerTurn queued repairs and runs them. The scheduled
+  // drain then requeues itself behind other writer tasks if more are pending
+  // (ScheduleRepairsIfPending), so a stream of deletes can't hold writer
+  // threads or delay a consolidation pass. Up to MaxRepairDrains() run at
+  // once: SVS repairs, like consolidate(ids), are safe from any number of
+  // threads.
+  if (compacting_.load()) return;  // the pass reschedules drains after it
+  std::vector<svs_task_h> batch;
+  {
+    absl::MutexLock lock(&repair_mutex_);
+    const size_t n = std::min(kRepairsPerTurn, pending_repairs_.size());
+    batch.assign(pending_repairs_.end() - n, pending_repairs_.end());
+    pending_repairs_.resize(pending_repairs_.size() - n);
+  }
+  const bool run = !batch.empty() && SvsMaintenance::Begin();
+  if (!batch.empty()) {
+    absl::ReaderMutexLock lock(&resize_mutex_);
+    for (svs_task_h task : batch) {
+      if (!run || compacting_.load()) {
+        // The next compaction consolidates the slot anyway.
+        svs_task_drop(task);
+        continue;
+      }
+      ScopedSvsError err;
+      // svs_task_complete frees the task when it succeeds. A failed one stays
+      // valid; it isn't retried, since the next compaction consolidates it.
+      if (!svs_task_complete(task, err.get())) {
+        VMSDK_LOG_EVERY_N_SEC(WARNING, nullptr, 10)
+            << "SVS_VAMANA repair failed: "
+            << SvsErrorToStatus(err.get(), "task_complete");
+        svs_task_drop(task);
+      }
+      ++repairs_run_;
+    }
+  }
+  if (run) SvsMaintenance::End();
+}
+
+template <typename T>
+void VectorSVS<T>::ScheduleRepairsIfPending() {
+  vmsdk::ThreadPool* pool = ValkeySearch::Instance().GetWriterThreadPool();
+  if (pool == nullptr) return;     // unit tests without a pool drain explicitly
+  if (compacting_.load()) return;  // the pass reschedules drains after it
+  while (true) {
+    size_t pending;
+    {
+      absl::MutexLock lock(&repair_mutex_);
+      pending = pending_repairs_.size();
+    }
+    // One drain per kRepairsPerTurn pending repairs, up to the limit.
+    const size_t wanted = std::min(
+        MaxRepairDrains(), (pending + kRepairsPerTurn - 1) / kRepairsPerTurn);
+    size_t active = active_drains_.load();
+    if (active >= wanted) return;
+    if (!active_drains_.compare_exchange_weak(active, active + 1)) continue;
+    auto drain = [weak = this->weak_from_this()] {
+      if (auto self = weak.lock()) {
+        self->DrainRepairs();
+        self->active_drains_.fetch_sub(1);
+        self->ScheduleRepairsIfPending();
+      }
+    };
+    if (!pool->Schedule(std::move(drain), vmsdk::ThreadPool::Priority::kHigh)) {
+      active_drains_.fetch_sub(1);
+      return;
+    }
+  }
+}
+
+template <typename T>
+void VectorSVS<T>::FreePendingRepairs() {
+  absl::MutexLock lock(&repair_mutex_);
+  for (svs_task_h task : pending_repairs_) svs_task_drop(task);
+  pending_repairs_.clear();
 }
 
 template <typename T>
@@ -2056,33 +2166,29 @@ bool VectorSVS<T>::ConsolidatePass() {
     before = deleted_ids_.size();
   }
   absl::MutexLock busy(&consolidation_mutex_);
+  // SVS consolidates every deleted slot inside compaction, and the repairs
+  // queued by DeleteFromSvs have done most of that work by now, so the pass
+  // compacts directly. SVS can't compact an index with no live entries; the
+  // caller then frees the emptied index's handle (ResetIfEmptied).
+  if (!HasLiveEntries(svs_index_)) return false;
+  // Compaction lets add_points reuse the freed slots. Shutdown doesn't need it.
+  if (SvsMaintenance::Stopped()) return false;
   ScopedSvsError err;
-  // Consolidation runs alongside this index's searches and writes, so it
-  // leaves them half the budget; compaction blocks the index and takes all.
-  const size_t limit = SvsMaintenanceThreads::Limit(svs_index_);
-  size_t consolidate_threads = 1;
   size_t compact_threads = 1;
   const absl::Time start = absl::Now();
-  bool consolidated_ok;
-  {
-    SvsMaintenanceThreads threads(std::max<size_t>(1, limit / 2));
-    consolidate_threads = threads.width();
-    consolidated_ok = svs_index_dynamic_consolidate(svs_index_, err.get());
-  }
-  if (!consolidated_ok) {
-    VMSDK_LOG_EVERY_N_SEC(WARNING, nullptr, 10)
-        << "SVS_VAMANA consolidate failed: "
-        << SvsErrorToStatus(err.get(), "index_dynamic_consolidate");
-    return false;
-  }
-  const absl::Time consolidated = absl::Now();
-  if (!HasLiveEntries(svs_index_)) return false;
-  // Compaction lets add_points reuse the freed slots; SVS runs it exclusively.
-  // Shutdown doesn't need it.
-  if (SvsMaintenance::Stopped()) return false;
   bool compacted;
   {
-    SvsMaintenanceThreads threads(limit);
+    // Compaction blocks the index and makes the queued repairs no-ops (it
+    // changes SVS's compaction epoch), so they are dropped, and drains take no
+    // more until it ends: each would wait on SVS's index lock meanwhile,
+    // holding a writer thread.
+    compacting_.store(true);
+    FreePendingRepairs();
+    absl::Cleanup resume = [this] {
+      compacting_.store(false);
+      ScheduleRepairsIfPending();
+    };
+    SvsMaintenanceThreads threads(SvsMaintenanceThreads::Limit(svs_index_));
     compact_threads = threads.width();
     compacted =
         svs_index_dynamic_compact(svs_index_, /*batchsize=*/0, err.get());
@@ -2093,9 +2199,9 @@ bool VectorSVS<T>::ConsolidatePass() {
         << SvsErrorToStatus(err.get(), "index_dynamic_compact");
     return false;
   }
-  // Ids deleted before the consolidation started are reclaimed now; until
-  // compaction succeeds they stay counted, so the trigger retries. Later ones
-  // (pushed after them) wait for the next pass.
+  // Ids deleted before the pass started are reclaimed now; until compaction
+  // succeeds they stay counted, so the trigger retries. Later ones (pushed
+  // after them) wait for the next pass.
   {
     absl::MutexLock map_lock(&label_mutex_);
     deleted_ids_.erase(
@@ -2103,14 +2209,12 @@ bool VectorSVS<T>::ConsolidatePass() {
         deleted_ids_.begin() + std::min(before, deleted_ids_.size()));
   }
   VMSDK_LOG(VERBOSE, nullptr)
-      << "SVS index consolidated: attribute="
+      << "SVS index compacted: attribute="
       << vmsdk::config::RedactIfNeeded(this->attribute_identifier_)
       << ", deleted=" << before
-      << ", consolidate_ms=" << absl::ToInt64Milliseconds(consolidated - start)
-      << ", compact_ms="
-      << absl::ToInt64Milliseconds(absl::Now() - consolidated)
-      << ", consolidate_threads=" << consolidate_threads
-      << ", compact_threads=" << compact_threads;
+      << ", compact_ms=" << absl::ToInt64Milliseconds(absl::Now() - start)
+      << ", compact_threads=" << compact_threads
+      << ", repairs=" << repairs_run_.exchange(0);
   return true;
 }
 
@@ -2288,6 +2392,7 @@ void VectorSVS<T>::MaybeConvert() {
         << backoff << " more writes: " << status;
     return;
   }
+  FreePendingRepairs();
   svs_index_free(svs_index_);
   svs_index_ = converted;
   ++Metrics::GetStats().svs_conversions_cnt;

@@ -43,6 +43,10 @@ struct svs_index;
 typedef struct svs_index *svs_index_h;
 struct svs_index_builder;
 typedef struct svs_index_builder *svs_index_builder_h;
+struct svs_task;
+typedef struct svs_task *svs_task_h;
+struct svs_error_desc;
+typedef struct svs_error_desc *svs_error_h;
 struct svs_threadpool_interface_ops;
 struct svs_threadpool_interface;
 }
@@ -310,14 +314,28 @@ class VectorSVS : public VectorType<T>,
   // during it are already past the trigger.
   void ConsolidateConcurrently()
       ABSL_LOCKS_EXCLUDED(resize_mutex_, label_mutex_, consolidation_mutex_);
-  // One background consolidate + compact; true if both ran and succeeded.
   // Frees the SVS handle of an index that deletes have emptied, so it holds no
   // SVS memory; the next add builds a new one. The caller holds resize_mutex_
   // exclusively.
   void ResetIfEmptied() ABSL_EXCLUSIVE_LOCKS_REQUIRED(resize_mutex_)
       ABSL_LOCKS_EXCLUDED(label_mutex_);
+  // One background compaction; true if it ran and succeeded.
   bool ConsolidatePass()
       ABSL_LOCKS_EXCLUDED(resize_mutex_, label_mutex_, consolidation_mutex_);
+  // Deletes one id from SVS (the caller holds the mutation lock). On a
+  // FINE_GRAIN index it queues SVS's follow-up repair of the deleted slot's
+  // incoming edges (svs_task_create_points_deletion), which DrainRepairs runs
+  // in the background; otherwise it is a plain svs_index_dynamic_delete_points.
+  bool DeleteFromSvs(uint64_t internal_id, size_t *deleted, svs_error_h err)
+      ABSL_SHARED_LOCKS_REQUIRED(resize_mutex_)
+          ABSL_LOCKS_EXCLUDED(repair_mutex_);
+  // Runs and frees the queued repairs on the writer pool, under the reader
+  // side of resize_mutex_.
+  void DrainRepairs() ABSL_LOCKS_EXCLUDED(resize_mutex_, repair_mutex_);
+  // Schedules a drain on the writer pool if repairs are queued and none is.
+  void ScheduleRepairsIfPending() ABSL_LOCKS_EXCLUDED(repair_mutex_);
+  // Frees queued repairs without running them (handle replaced or freed).
+  void FreePendingRepairs() ABSL_LOCKS_EXCLUDED(repair_mutex_);
   // FT.INFO's memory_bytes. SVS reports memory under its exclusive lock,
   // which waits for every search and write in flight, and FT.INFO runs on the
   // main thread. So this returns the last value and refreshes it in the
@@ -357,6 +375,15 @@ class VectorSVS : public VectorType<T>,
   // Held while SVS consolidates and compacts a FINE_GRAIN index in the
   // background (acquired after resize_mutex_).
   mutable absl::Mutex consolidation_mutex_ ABSL_ACQUIRED_AFTER(resize_mutex_);
+  // Follow-up repairs of deleted slots, run by DrainRepairs. A task keeps its
+  // SVS index alive until freed, so they are freed when the handle goes.
+  absl::Mutex repair_mutex_;
+  std::vector<svs_task_h> pending_repairs_ ABSL_GUARDED_BY(repair_mutex_);
+  std::atomic<size_t> active_drains_{0};
+  // Set while a pass compacts; drains take no repairs meanwhile.
+  std::atomic<bool> compacting_{false};
+  // Repairs run since the last pass, for its log line.
+  std::atomic<uint64_t> repairs_run_{0};
   mutable std::atomic<size_t> memory_bytes_{0};
   mutable std::atomic<bool> memory_refresh_pending_{false};
   // Set by LoadFromRDB when the saved SVS payload was skipped; consumed by

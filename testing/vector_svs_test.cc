@@ -119,6 +119,18 @@ class VectorSVSTestPeer {
   static absl::Mutex &ConsolidationMutex(VectorSVS<float> &index) {
     return index.consolidation_mutex_;
   }
+  // Runs queued repairs until none are left.
+  static void DrainRepairs(VectorSVS<float> &index) {
+    while (PendingRepairs(index) > 0) index.DrainRepairs();
+  }
+  static size_t PendingRepairs(VectorSVS<float> &index)
+      ABSL_NO_THREAD_SAFETY_ANALYSIS {
+    absl::MutexLock lock(&index.repair_mutex_);
+    return index.pending_repairs_.size();
+  }
+  static uint64_t RepairsRun(VectorSVS<float> &index) {
+    return index.repairs_run_.load();
+  }
   // As if a background consolidation were scheduled.
   static void SetConsolidating(VectorSVS<float> &index, bool consolidating) {
     index.consolidating_.store(consolidating);
@@ -1509,6 +1521,78 @@ TEST_F(VectorSVSTest, PassRechecksDeletesThatArrivedDuringIt) {
       << "the deletes made during the pass were not rechecked";
 }
 
+// Each delete queues SVS's repair of the deleted slot's incoming edges.
+// Several threads run those repairs while writers delete and re-add keys,
+// which also triggers compactions inline (no writer pool here). Afterwards a
+// pass must compact cleanly (SVS throws if a live node still points at a
+// dropped slot) and every live vector must be its own nearest.
+TEST_F(VectorSVSTest, RepairsRunAlongsideWritesAndCompactions) {
+  const size_t kKeys = 3000;
+  const int kWriters = 4, kRepairers = 3, kRounds = 1500;
+  auto index = VectorSVS<float>::Create(
+      CreateSVSVectorIndexProto(kDimensions, data_model::DISTANCE_METRIC_L2,
+                                data_model::SVS_COMPRESSION_NONE),
+      attribute_identifier, attribute_data_type, 0);
+  VMSDK_EXPECT_OK(index);
+  auto vectors = DeterministicallyGenerateVectors(2 * kKeys, kDimensions, 2.0);
+  // Key k holds vectors[k] or, once re-added, vectors[kKeys + k].
+  std::vector<std::atomic<int>> version(kKeys);
+  for (size_t i = 0; i < kKeys; ++i) {
+    VMSDK_EXPECT_OK(testing_infra::AddVectorRecord(**index, IndexToKey(i),
+                                                   VectorToStr(vectors[i])));
+  }
+  std::atomic<bool> stop{false};
+  std::vector<std::thread> repairers;
+  for (int r = 0; r < kRepairers; ++r) {
+    repairers.emplace_back([&] {
+      while (!stop.load()) {
+        VectorSVSTestPeer::DrainRepairs(**index);
+        std::this_thread::yield();
+      }
+    });
+  }
+  // Records are prepared on this (main) thread; writers only apply them.
+  // Each writer owns the keys congruent to w, so no key races.
+  std::vector<std::vector<PreparedRecord>> steps(kWriters);
+  for (int w = 0; w < kWriters; ++w) {
+    std::mt19937 rng(w);
+    for (int round = 0; round < kRounds; ++round) {
+      const size_t k =
+          (rng() % (kKeys / kWriters)) * kWriters + static_cast<size_t>(w);
+      const int v = 1 - version[k].load();
+      version[k] = v;
+      steps[w].push_back(PrepareRecord(**index, k, vectors[v * kKeys + k]));
+    }
+  }
+  std::vector<std::thread> writers;
+  for (int w = 0; w < kWriters; ++w) {
+    writers.emplace_back([&, w] {
+      for (auto &step : steps[w]) {
+        VMSDK_EXPECT_OK(
+            (*index)->RemoveRecord(step.key, indexes::DeletionType::kRecord));
+        VMSDK_EXPECT_OK((*index)->AddRecord(step.key, std::move(step.data)));
+      }
+    });
+  }
+  for (auto &t : writers) t.join();
+  stop = true;
+  for (auto &t : repairers) t.join();
+  VectorSVSTestPeer::DrainRepairs(**index);
+  EXPECT_EQ(VectorSVSTestPeer::PendingRepairs(**index), 0u);
+  EXPECT_GT(VectorSVSTestPeer::RepairsRun(**index), 0u);
+  ASSERT_GT(VectorSVSTestPeer::DeletedIdCount(**index), 0u);
+  VectorSVSTestPeer::ConsolidateConcurrently(**index);
+  EXPECT_EQ(VectorSVSTestPeer::DeletedIdCount(**index), 0u)
+      << "the final pass did not compact (see the SVS_VAMANA compact log)";
+  for (size_t k = 0; k < kKeys; k += 7) {
+    auto result = (*index)->Search(
+        VectorToStr(vectors[version[k].load() * kKeys + k]), 1, CancelNever());
+    VMSDK_EXPECT_OK(result);
+    ASSERT_EQ(result->size(), 1u);
+    EXPECT_EQ((*result)[0].external_id, IndexToKey(k)) << "key " << k;
+  }
+}
+
 // FT.INFO's memory_bytes never waits behind a consolidation or conversion
 // (which holds resize_mutex_ exclusively on a restored index): the refresh,
 // inline here without a utility pool, is skipped and the last value stays,
@@ -1914,6 +1998,8 @@ TEST_F(VectorSVSTest, EmptiedIndexReleasesItsHandle) {
   VectorSVSTestPeer::WaitForConsolidation(**index);
   EXPECT_EQ(VectorSVSTestPeer::Handle(**index), nullptr);
   EXPECT_EQ(VectorSVSTestPeer::DeletedIdCount(**index), 0u);
+  // The deletes' queued repairs went with the handle.
+  EXPECT_EQ(VectorSVSTestPeer::PendingRepairs(**index), 0u);
   auto empty = (*index)->Search(VectorToStr(vectors[0]), 1, CancelNever());
   VMSDK_EXPECT_OK(empty);
   EXPECT_TRUE(empty->empty());
