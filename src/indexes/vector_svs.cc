@@ -10,10 +10,12 @@
 #include <algorithm>
 #include <atomic>
 #include <bit>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <queue>
@@ -1456,7 +1458,8 @@ template <typename T>
 absl::StatusOr<std::priority_queue<std::pair<float, hnswlib::labeltype>>>
 VectorSVS<T>::SearchKnn(absl::string_view query, uint64_t count,
                         hnswlib::BaseFilterFunctor* filter,
-                        std::optional<size_t> ef_runtime) {
+                        std::optional<size_t> ef_runtime,
+                        std::optional<float> svs_radius) {
   std::priority_queue<std::pair<float, hnswlib::labeltype>> knn;
   // Unimplemented, not FailedPrecondition: fan-out reads the latter as a
   // cluster consistency failure and would replace the reason.
@@ -1494,8 +1497,11 @@ VectorSVS<T>::SearchKnn(absl::string_view query, uint64_t count,
   }
 
   ScopedSvsError err;
-  const size_t effective_window = std::max<size_t>(
-      k, ef_runtime.value_or(build_config_.search_window_size));
+  // A range search goes past its window while it finds neighbors in range, so
+  // only top-k needs the window raised to k.
+  const size_t window = ef_runtime.value_or(build_config_.search_window_size);
+  const size_t effective_window =
+      svs_radius ? window : std::max<size_t>(k, window);
   SearchParamsPtr search_params(
       svs_search_params_create_vamana(effective_window, err.get()));
   if (!search_params) {
@@ -1510,9 +1516,17 @@ VectorSVS<T>::SearchKnn(absl::string_view query, uint64_t count,
   auto results_cleanup =
       absl::MakeCleanup([&results]() { svs_search_results_free(&results); });
 
-  if (!svs_index_search_topk(svs_index_, fp32_query, /*num_queries=*/1, k,
-                             &results, search_params.get(), filter_arg,
-                             err.get())) {
+  if (svs_radius) {
+    if (!svs_index_search_range(svs_index_, fp32_query, /*num_queries=*/1,
+                                *svs_radius, /*max_results=*/k, &results,
+                                search_params.get(), filter_arg, err.get())) {
+      ++Metrics::GetStats().svs_search_exceptions_cnt;
+      return SvsErrorToStatus(err.get(), "index_search_range");
+    }
+  } else if (!svs_index_search_topk(svs_index_, fp32_query,
+                                    /*num_queries=*/1, k, &results,
+                                    search_params.get(), filter_arg,
+                                    err.get())) {
     ++Metrics::GetStats().svs_search_exceptions_cnt;
     return SvsErrorToStatus(err.get(), "index_search_topk");
   }
@@ -1553,10 +1567,11 @@ absl::StatusOr<std::vector<Neighbor>> VectorSVS<T>::Search(
 #endif
 }
 
-// Fetches up to search.max-nonvector-search-results-fetched nearest
-// neighbors and keeps those within the radius. When the fetch reaches the cap
-// with its farthest candidate still in range, keys may be missing, so every
-// vector is scanned exactly instead.
+// Fetches up to search.max-nonvector-search-results-fetched neighbors within
+// the radius with an SVS range search, or, for radii SVS can't express, the
+// nearest neighbors, keeping those within the radius. When the fetch reaches
+// the cap with its farthest candidate still in range, keys may be missing, so
+// every vector is scanned exactly instead.
 template <typename T>
 absl::StatusOr<std::vector<Neighbor>> VectorSVS<T>::SearchRange(
     absl::string_view query, float radius, cancel::Token& cancellation_token,
@@ -1564,8 +1579,22 @@ absl::StatusOr<std::vector<Neighbor>> VectorSVS<T>::SearchRange(
 #if defined(__linux__) && defined(__x86_64__)
   const size_t max_candidates = static_cast<size_t>(
       options::GetMaxNonVectorSearchResultsFetched().GetValue());
-  VMSDK_ASSIGN_OR_RETURN(
-      auto knn, SearchKnn(query, max_candidates, filter.get(), std::nullopt));
+  // SVS keeps L2 distances below its radius and IP/COSINE similarities
+  // (1 - distance) above it, and needs a positive radius. Nudged one ulp
+  // outward so neighbors exactly at `radius` come back; the check below
+  // applies the radius exactly. IP/COSINE radii of 1 and above have no
+  // positive similarity bound and use top-k instead.
+  std::optional<float> svs_radius;
+  if (this->distance_metric_ == data_model::DISTANCE_METRIC_L2) {
+    if (radius >= 0.0f) {
+      svs_radius = std::nextafter(radius, std::numeric_limits<float>::max());
+    }
+  } else if (radius < 1.0f) {
+    svs_radius = std::nextafter(1.0f - radius, 0.0f);
+  }
+  VMSDK_ASSIGN_OR_RETURN(auto knn, SearchKnn(query, max_candidates,
+                                             filter.get(), std::nullopt,
+                                             svs_radius));
   // As in Search: check the deadline now that SVS has returned. A timed-out
   // query keeps the candidates SVS found and skips the exhaustive scan; the
   // caller reports the timeout unless partial results are enabled.

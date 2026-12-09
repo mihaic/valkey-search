@@ -3143,6 +3143,32 @@ TEST_P(VectorSVSMetricTest, SearchRangeKeepsDocsWithinRadius) {
   }
 }
 
+// SVS keeps similarities strictly above its radius; doc 2 scores exactly 0,
+// so radius 0 must still return it.
+TEST_P(VectorSVSMetricTest, SearchRangeKeepsDocAtRadius) {
+  auto svs = CreatePopulatedSvs();
+  const auto query_vector = MetricTestQuery(GetParam().metric);
+  auto result =
+      svs->SearchRange(VectorToStr(query_vector), 0.0f, CancelNever());
+  VMSDK_EXPECT_OK(result);
+  std::vector<size_t> docs;
+  for (const auto &neighbor : *result) docs.push_back(DocIndex(neighbor));
+  EXPECT_THAT(docs, testing::ElementsAre(2));
+}
+
+// Radius 1 has no positive similarity bound, so SVS's top-k answers; docs 0
+// and 4 score exactly 1 and are kept.
+TEST_P(VectorSVSMetricTest, SearchRangeRadiusOneKeepsEveryDoc) {
+  auto svs = CreatePopulatedSvs();
+  const auto query_vector = MetricTestQuery(GetParam().metric);
+  auto result =
+      svs->SearchRange(VectorToStr(query_vector), 1.0f, CancelNever());
+  VMSDK_EXPECT_OK(result);
+  std::vector<size_t> docs;
+  for (const auto &neighbor : *result) docs.push_back(DocIndex(neighbor));
+  EXPECT_THAT(docs, testing::UnorderedElementsAre(0, 1, 2, 3, 4));
+}
+
 TEST_P(VectorSVSMetricTest, ZeroQueryScoresOne) {
   const auto &param = GetParam();
   auto svs = CreatePopulatedSvs();
@@ -3254,6 +3280,38 @@ TEST_P(VectorSVSL2CosineTest, NonFiniteQueryRejectedOnEveryPath) {
   VMSDK_EXPECT_OK(fetch_cap.SetValue(0));
   EXPECT_TRUE(absl::IsInvalidArgument(
       (*index)->SearchRange(query, 1.0f, CancelNever()).status()));
+}
+
+// L2 squared distances 0, 1 and 4: radius 1 keeps the doc exactly at it,
+// which SVS's strict bound alone would drop, and radius 0 keeps the match.
+TEST_F(VectorSVSTest, SearchRangeL2KeepsDocAtRadius) {
+  constexpr int kDims = 4;
+  auto index = VectorSVS<float>::Create(
+      CreateSVSVectorIndexProto(kDims, data_model::DISTANCE_METRIC_L2,
+                                data_model::SVS_COMPRESSION_NONE),
+      attribute_identifier, attribute_data_type, 0);
+  VMSDK_EXPECT_OK(index);
+  const std::vector<std::vector<float>> vectors = {
+      {0, 0, 0, 0}, {1, 0, 0, 0}, {2, 0, 0, 0}};
+  for (size_t i = 0; i < vectors.size(); ++i) {
+    VMSDK_EXPECT_OK(testing_infra::AddVectorRecord(**index, IndexToKey(i),
+                                                   VectorToStr(vectors[i])));
+  }
+  const auto query = VectorToStr(vectors[0]);
+  for (const auto &[radius, expected] :
+       std::vector<std::pair<float, std::vector<int>>>{{0.0f, {0}},
+                                                       {1.0f, {0, 1}}}) {
+    auto result = (*index)->SearchRange(query, radius, CancelNever());
+    VMSDK_EXPECT_OK(result);
+    std::vector<int> docs;
+    for (const auto &neighbor : *result) {
+      for (int i = 0; i < static_cast<int>(vectors.size()); ++i) {
+        if (neighbor.external_id == IndexToKey(i)) docs.push_back(i);
+      }
+    }
+    EXPECT_THAT(docs, testing::UnorderedElementsAreArray(expected))
+        << "radius " << radius;
+  }
 }
 
 // A failed SVS add counts in svs_add_exceptions_count; forced with an id SVS
